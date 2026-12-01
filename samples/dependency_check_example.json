@@ -1,0 +1,25 @@
+{
+  "expected_sha256": "把 GET /releases/{id}/download 下载产物后算出的 64 位小写 sha256 填到这里",
+  "library_dirs": [
+    {
+      "path": "/opt/oldmachine/lib",
+      "libraries": [
+        {
+          "file": "libc.so.6",
+          "provided_versions": ["GLIBC_2.2.5"],
+          "needs": []
+        }
+      ]
+    },
+    {
+      "path": "/opt/newmachine/lib",
+      "libraries": [
+        {
+          "file": "libc.so.6",
+          "provided_versions": ["GLIBC_2.2.5", "GLIBC_2.34"],
+          "needs": []
+        }
+      ]
+    }
+  ]
+}

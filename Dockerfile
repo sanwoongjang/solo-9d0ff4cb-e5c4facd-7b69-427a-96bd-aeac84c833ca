@@ -5,13 +5,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     DATA_DIR=/data \
-    VERIFY_DELAY_SECONDS=2
+    VERIFY_DELAY_SECONDS=2 \
+    DEPCHECK_DELAY_SECONDS=2
 
 WORKDIR /srv
 
 COPY requirements.txt /srv/requirements.txt
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-pip \
+    && apt-get install -y --no-install-recommends python3 python3-pip binutils \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip install --break-system-packages -r /srv/requirements.txt \
     && apt-get purge -y python3-pip \

@@ -9,8 +9,12 @@ services:
       # 核验开始前固定等待 2 秒，方便在 /docs 演示“核验期间换稿”。
       # 生产部署可改为 0。
       VERIFY_DELAY_SECONDS: "2"
+      # 依赖核对受理后固定等待 2 秒，方便在 /docs 演示“核对期间换稿”：
+      # 受理已把选中产物复制为独立快照，等待期间换稿不影响核对报告。
+      DEPCHECK_DELAY_SECONDS: "2"
       MAX_SOURCE_BYTES: "1048576"
       COMPILE_TIMEOUT: "120"
+      READELF_TIMEOUT: "60"
     volumes:
       - release_verify_data:/data
     restart: unless-stopped

@@ -22,12 +22,16 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from .elfdeps import ELFParseError, read_elf_dependencies, resolve_dependencies
 
 # --------------------------------------------------------------------------- #
 # 配置
@@ -40,8 +44,18 @@ MAX_SOURCE_BYTES = int(os.environ.get("MAX_SOURCE_BYTES", str(1024 * 1024)))
 # 核验开始前的固定等待秒数，仅用于演示/自测"换稿交错"。生产可设为 0。
 VERIFY_DELAY_SECONDS = float(os.environ.get("VERIFY_DELAY_SECONDS", "0"))
 COMPILE_TIMEOUT = int(os.environ.get("COMPILE_TIMEOUT", "120"))
+# readelf 调用超时秒数。
+READELF_BIN = os.environ.get("READELF_BIN", "readelf")
+READELF_TIMEOUT = int(os.environ.get("READELF_TIMEOUT", "60"))
+# 依赖核对受理后的固定等待秒数，仅用于演示"核对期间换稿"：
+# 受理已把选中产物复制成独立快照，等待期间换稿不应影响核对报告。
+DEPCHECK_DELAY_SECONDS = float(os.environ.get("DEPCHECK_DELAY_SECONDS", "0"))
+MAX_LIB_DIRS = int(os.environ.get("MAX_LIB_DIRS", "64"))
+MAX_LIBS_PER_DIR = int(os.environ.get("MAX_LIBS_PER_DIR", "1024"))
 
 RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+LIBFILE_RE = re.compile(r"^[A-Za-z0-9._+=-]{1,255}$")
 RELEASE_STATUS = ("uploaded", "verifying", "passed", "failed", "mismatch")
 
 RELEASES: dict[str, "ReleaseRecord"] = {}
@@ -105,6 +119,14 @@ def _snapshot_dir(release_id: str, generation: int) -> Path:
 
 def _artifact_path(release_id: str, generation: int) -> Path:
     return _release_dir(release_id) / f"artifact-gen{generation}.bin"
+
+
+def _checks_dir() -> Path:
+    return DATA_DIR / "depchecks"
+
+
+def _check_dir(check_id: str) -> Path:
+    return _checks_dir() / check_id
 
 
 def _validate_release_id(release_id: str) -> None:
@@ -288,6 +310,53 @@ def _result(status: str, generation: int, started_at: float,
 
 
 # --------------------------------------------------------------------------- #
+# 共享库依赖核对的请求模型
+# --------------------------------------------------------------------------- #
+
+
+class LibraryNeed(BaseModel):
+    """库自身依赖的另一个库及其版本需求。"""
+
+    file: str = Field(..., description="被依赖库文件名（DT_NEEDED 名称，不含目录）")
+    versions: list[str] = Field(
+        default_factory=list,
+        description="对该库要求的 GNU 版本标签；无版本需求时为空列表",
+    )
+
+
+class LibrarySpec(BaseModel):
+    """目录清单中的单个库。"""
+
+    file: str = Field(..., description="库文件名（不含目录），同名库按搜索顺序遮蔽")
+    provided_versions: list[str] = Field(
+        default_factory=list,
+        description="该库自身提供的版本标签（如 GLIBC_2.28）",
+    )
+    needs: list[LibraryNeed] = Field(
+        default_factory=list,
+        description="该库自身的 DT_NEEDED 及对应的 GNU 版本需求",
+    )
+
+
+class LibraryDir(BaseModel):
+    """目标机上的一个库目录，目录按提交顺序构成搜索顺序。"""
+
+    path: str = Field(..., description="目标机库目录（仅作标识/报告用，不会在服务端访问）")
+    libraries: list[LibrarySpec] = Field(default_factory=list)
+
+
+class DependencyCheckRequest(BaseModel):
+    """依赖核对请求体。"""
+
+    expected_sha256: str = Field(
+        ..., description="预期产物 SHA256（64 位小写十六进制），须与当前可下载产物一致"
+    )
+    library_dirs: list[LibraryDir] = Field(
+        ..., description="按目标机搜索顺序排列的库目录清单"
+    )
+
+
+# --------------------------------------------------------------------------- #
 # FastAPI
 # --------------------------------------------------------------------------- #
 
@@ -295,6 +364,7 @@ def _result(status: str, generation: int, started_at: float,
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> Any:
     (DATA_DIR / "releases").mkdir(parents=True, exist_ok=True)
+    _checks_dir().mkdir(parents=True, exist_ok=True)
     yield
 
 
@@ -318,7 +388,13 @@ async def root() -> dict[str, str]:
 @app.get("/health", tags=["meta"])
 async def health() -> dict[str, Any]:
     gcc = shutil.which(GCC_BIN)
-    return {"status": "ok", "gcc": gcc, "data_dir": str(DATA_DIR)}
+    readelf = shutil.which(READELF_BIN)
+    return {
+        "status": "ok",
+        "gcc": gcc,
+        "readelf": readelf,
+        "data_dir": str(DATA_DIR),
+    }
 
 
 @app.post("/releases/{release_id}/source", tags=["releases"],
@@ -490,3 +566,164 @@ async def download_artifact(release_id: str) -> FileResponse:
             media_type="application/octet-stream",
             filename=f"{release_id}-gen{rec.generation}.bin",
         )
+
+
+# --------------------------------------------------------------------------- #
+# 共享库依赖核对
+# --------------------------------------------------------------------------- #
+
+
+def _validate_depcheck_payload(req: DependencyCheckRequest) -> None:
+    """对库目录清单做输入校验（文件名/规模限制，防止清单穿越与滥用）。"""
+    if not SHA256_RE.fullmatch(req.expected_sha256):
+        raise HTTPException(
+            status_code=400,
+            detail="expected_sha256 必须是 64 位小写十六进制 SHA256 摘要",
+        )
+    if len(req.library_dirs) > MAX_LIB_DIRS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"库目录数量超过上限 {MAX_LIB_DIRS}",
+        )
+    for d in req.library_dirs:
+        if not d.path.strip():
+            raise HTTPException(status_code=400, detail="库目录 path 不能为空")
+        if len(d.libraries) > MAX_LIBS_PER_DIR:
+            raise HTTPException(
+                status_code=400,
+                detail=f"目录 {d.path} 内库数量超过上限 {MAX_LIBS_PER_DIR}",
+            )
+        for lib in d.libraries:
+            if not LIBFILE_RE.fullmatch(lib.file) or "/" in lib.file or "\\" in lib.file:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"库文件名非法：{lib.file!r}（仅允许 1-255 位字母、数字、"
+                        "点、下划线、短横线、加号、等号，且不得含路径分隔符）"
+                    ),
+                )
+            for sub in lib.needs:
+                if not LIBFILE_RE.fullmatch(sub.file) or "/" in sub.file or "\\" in sub.file:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"依赖文件名非法：{sub.file!r}（同上限制）",
+                    )
+
+
+@app.post(
+    "/releases/{release_id}/dependency-check",
+    tags=["dependency-check"],
+    summary="按发布号与预期 SHA256 选取当前通过核验的 ELF，逐层核对共享库依赖",
+)
+async def dependency_check(
+    release_id: str, req: DependencyCheckRequest
+) -> dict[str, Any]:
+    """受理时即锁定产物快照，核对期间换稿不影响本报告。
+
+    选取规则：发布号当前必须有“通过核验且可下载”的产物，且其 SHA256 与
+    ``expected_sha256`` 完全一致；找不到摘要匹配的当前可下载产物 -> 409 冲突。
+    """
+    _validate_release_id(release_id)
+    _validate_depcheck_payload(req)
+
+    check_id = uuid.uuid4().hex
+    accepted_at = time.time()
+
+    # ---- 受理：在状态锁内确认产物并复制独立快照 ----
+    async with STATE_LOCK:
+        rec = RELEASES.get(release_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="发布号不存在")
+        if rec.artifact_path is None or not rec.artifact_path.exists():
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "当前无可下载产物（未通过核验或已换稿），无法受理依赖核对；"
+                    f"当前状态={rec.status}，代次={rec.generation}。"
+                ),
+            )
+        current_path = rec.artifact_path
+        current_generation = rec.generation
+        # 在线程池计算摘要，避免阻塞事件循环。
+        actual_sha = await asyncio.to_thread(_sha256_file, current_path)
+        if actual_sha != req.expected_sha256:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "reason": "摘要冲突：当前可下载产物的 SHA256 与 expected_sha256 不一致",
+                    "expected_sha256": req.expected_sha256,
+                    "current_sha256": actual_sha,
+                    "current_generation": current_generation,
+                },
+            )
+
+        cdir = _check_dir(check_id)
+        cdir.mkdir(parents=True, exist_ok=True)
+        snapshot = cdir / "artifact.elf"
+        # 复制（而非直接引用 rec.artifact_path）：受理之后即使换稿删除了
+        # 当前产物，本核对仍以受理时选中的文件为准。
+        try:
+            await asyncio.to_thread(shutil.copyfile, current_path, snapshot)
+        except OSError as exc:
+            shutil.rmtree(cdir, ignore_errors=True)
+            raise HTTPException(
+                status_code=500, detail=f"受理快照落盘失败：{exc}"
+            ) from exc
+
+    # ---- 核对：锁外执行。演示用等待，窗口内可换稿 ----
+    try:
+        if DEPCHECK_DELAY_SECONDS > 0:
+            await asyncio.sleep(DEPCHECK_DELAY_SECONDS)
+        try:
+            needed, version_needs = await asyncio.to_thread(
+                read_elf_dependencies, snapshot, READELF_BIN, READELF_TIMEOUT
+            )
+        except ELFParseError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"选中产物无法作为 ELF 解析：{exc}",
+            ) from exc
+
+        dirs_payload = [d.model_dump() for d in req.library_dirs]
+        report = await asyncio.to_thread(
+            resolve_dependencies,
+            needed,
+            version_needs,
+            dirs_payload,
+            f"artifact({actual_sha[:12]}…)",
+        )
+    finally:
+        # 核对结束即清理快照，避免磁盘增长。
+        shutil.rmtree(_check_dir(check_id), ignore_errors=True)
+
+    missing = report["missing"]
+    return {
+        "check_id": check_id,
+        "release_id": release_id,
+        "accepted_at": accepted_at,
+        "pinned_at_acceptance": True,
+        "selected_generation": current_generation,
+        "selected_sha256": actual_sha,
+        "artifact_dt_needed": needed,
+        "artifact_version_needs": version_needs,
+        "status": report["status"],
+        "complete": not missing,
+        "search_order": report["search_order"],
+        "resolved_libraries": report["resolved_libraries"],
+        "edges_checked": report["edges_checked"],
+        "cycles": report["cycles"],
+        "missing": missing,
+        "summary": {
+            "direct_needed": len(needed),
+            "resolved_library_files": len(report["resolved_libraries"]),
+            "edges_checked": len(report["edges_checked"]),
+            "missing_count": len(missing),
+            "missing_libraries": sum(
+                1 for m in missing if m["kind"] == "missing_library"
+            ),
+            "missing_versions": sum(
+                1 for m in missing if m["kind"] == "missing_version"
+            ),
+            "cycles_detected": len(report["cycles"]),
+        },
+    }
